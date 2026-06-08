@@ -11,6 +11,9 @@ views:
       - url
     startDate: note.date
     endDate: note.endDate
+    recurrence: note.recurrence
+    exceptionDates: note.exdate
+    recurrenceOverrides: note.recurrenceOverrides
     weekStartDay: monday
   - type: cards
     name: Table

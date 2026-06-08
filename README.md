@@ -12,6 +12,7 @@ Built with [FullCalendar](https://github.com/fullcalendar/fullcalendar) for a ro
 - Drag and drop events to reschedule them - automatically updates note frontmatter.
 - Navigate between months with intuitive controls.
 - Support for single-day and multi-day events (with optional end dates).
+- Support for recurring events, exception dates, and per-occurrence overrides.
 - Click entries to open them or use context menus for more options.
 
 ## Installation
@@ -47,6 +48,39 @@ endDate: 2025-10-18
 ```
 
 Any JavaScript-parseable date format is supported. For multi-day events, configure both a start date and an optional end date property.
+
+### Recurring Events
+
+Calendar views can optionally map properties for recurrence rules, exception dates, and recurrence overrides. These fields are configured per Base view, so you can choose the property names that match your notes.
+
+```yaml
+views:
+  - type: calendar
+    name: Calendar
+    startDate: note.start
+    endDate: note.end
+    recurrence: note.recurrence
+    exceptionDates: note.exdate
+    recurrenceOverrides: note.recurrenceOverrides
+```
+
+The recurrence property accepts an RRULE string, with or without the `RRULE:` prefix.
+
+```yaml
+---
+start: 2026-06-02
+end: 2026-06-02
+recurrence: FREQ=WEEKLY;BYDAY=TU
+exdate:
+  - 2026-06-16
+recurrenceOverrides:
+  - recurrenceId: 2026-06-09
+    start: 2026-06-10
+    end: 2026-06-10
+---
+```
+
+Exception dates remove individual generated occurrences. Recurrence overrides remove the original generated occurrence at `recurrenceId` and render a one-off replacement using any override fields in the object. Override fields use the same property names configured in the Base view, for example `start`/`end` when the view uses `note.start`/`note.end`.
 
 ## Credits
 

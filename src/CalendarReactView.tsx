@@ -1,11 +1,14 @@
 import type {
+  DurationInput,
   EventApi,
   EventClickArg,
   EventContentArg,
   EventDropArg,
+  EventInput,
 } from "@fullcalendar/core";
 import dayGridPlugin from "@fullcalendar/daygrid";
 import interactionPlugin from "@fullcalendar/interaction";
+import rrulePlugin from "@fullcalendar/rrule";
 import FullCalendar from "@fullcalendar/react";
 import { BasesEntry, BasesPropertyId, DateValue, Value } from "obsidian";
 import React, { useCallback, useEffect, useRef } from "react";
@@ -14,6 +17,23 @@ import { useApp } from "./hooks";
 
 export interface CalendarHandle {
   updateSize(): void;
+}
+
+export interface CalendarRecurrenceOverride {
+  recurrenceId: Date;
+  startDate?: Date | null;
+  endDate?: Date | null;
+  status?: string;
+  propertyOverrides: Record<string, Value>;
+}
+
+export interface CalendarEntry {
+  entry: BasesEntry;
+  startDate: Date;
+  endDate?: Date;
+  recurrenceRule?: string;
+  exceptionDates: Date[];
+  recurrenceOverrides: CalendarRecurrenceOverride[];
 }
 
 interface CalendarReactViewProps {
@@ -57,49 +77,22 @@ export const CalendarReactView: React.FC<CalendarReactViewProps> = ({
     }
     return () => {
       if (calendarHandleRef) {
-        (calendarHandleRef as React.RefObject<CalendarHandle | null>).current = null;
+        (calendarHandleRef as React.RefObject<CalendarHandle | null>).current =
+          null;
       }
     };
   }, [calendarHandleRef]);
 
-  const events = entries.map((calEntry) => {
-    // FullCalendar treats end dates as exclusive when allDay is true
-    // We need to add one day to the end date to make it inclusive
-    // But if start and end are the same day, we don't set an end date (single day event)
-    let adjustedEndDate = calEntry.endDate;
-    if (calEntry.endDate) {
-      const startDateOnly = new Date(
-        calEntry.startDate.getFullYear(),
-        calEntry.startDate.getMonth(),
-        calEntry.startDate.getDate(),
+  const events = entries.flatMap((calEntry): EventInput[] => {
+    try {
+      return buildEventsForEntry(calEntry);
+    } catch (error) {
+      console.error(
+        `Error building calendar events for ${calEntry.entry.file.path}:`,
+        error,
       );
-      const endDateOnly = new Date(
-        calEntry.endDate.getFullYear(),
-        calEntry.endDate.getMonth(),
-        calEntry.endDate.getDate(),
-      );
-
-      if (startDateOnly.getTime() === endDateOnly.getTime()) {
-        // Same day event - don't set end date to avoid showing as multi-day
-        adjustedEndDate = undefined;
-      } else {
-        // Multi-day event - add one day to make end date inclusive
-        adjustedEndDate = new Date(calEntry.endDate);
-        adjustedEndDate.setDate(adjustedEndDate.getDate() + 1);
-      }
+      return [buildBaseEvent(calEntry)];
     }
-
-    return {
-      id: calEntry.entry.file.path,
-      title: calEntry.entry.file.basename,
-      start: calEntry.startDate,
-      end: adjustedEndDate,
-      allDay: true,
-      extendedProps: {
-        entry: calEntry.entry,
-        originalEndDate: calEntry.endDate, // Keep track of original end date for drag operations
-      },
-    };
   });
 
   const handleEventClick = useCallback(
@@ -114,7 +107,9 @@ export const CalendarReactView: React.FC<CalendarReactViewProps> = ({
         return;
       }
 
-      const clickedLink = target.closest(".internal-link") as HTMLElement | null;
+      const clickedLink = target.closest(
+        ".internal-link",
+      ) as HTMLElement | null;
       if (clickedLink) {
         return;
       }
@@ -134,10 +129,16 @@ export const CalendarReactView: React.FC<CalendarReactViewProps> = ({
   );
 
   // Track contextmenu listeners per element to prevent duplicates across hover cycles
-  const contextMenuListenersRef = useRef(new WeakMap<HTMLElement, (evt: Event) => void>());
+  const contextMenuListenersRef = useRef(
+    new WeakMap<HTMLElement, (evt: Event) => void>(),
+  );
 
   const handleEventMouseEnter = useCallback(
-    (mouseEnterInfo: { event: EventApi; el: HTMLElement; jsEvent: MouseEvent }) => {
+    (mouseEnterInfo: {
+      event: EventApi;
+      el: HTMLElement;
+      jsEvent: MouseEvent;
+    }) => {
       const entry = mouseEnterInfo.event.extendedProps.entry as BasesEntry;
       const el = mouseEnterInfo.el;
 
@@ -276,10 +277,14 @@ export const CalendarReactView: React.FC<CalendarReactViewProps> = ({
       if (!app) return null;
 
       const entry = eventInfo.event.extendedProps.entry as BasesEntry;
+      const recurrenceOverride = eventInfo.event.extendedProps
+        .recurrenceOverride as CalendarRecurrenceOverride | undefined;
       const validProperties: { propertyId: BasesPropertyId; value: Value }[] =
         [];
       for (const prop of properties) {
-        const value = tryGetValue(entry, prop);
+        const value =
+          getOverrideValue(recurrenceOverride, prop) ??
+          tryGetValue(entry, prop);
         if (value && hasNonEmptyValue(value)) {
           validProperties.push({ propertyId: prop, value });
         }
@@ -324,7 +329,7 @@ export const CalendarReactView: React.FC<CalendarReactViewProps> = ({
   return (
     <FullCalendar
       ref={calendarRef}
-      plugins={[dayGridPlugin, interactionPlugin]}
+      plugins={[dayGridPlugin, interactionPlugin, rrulePlugin]}
       initialView="dayGridMonth"
       firstDay={weekStartDay}
       headerToolbar={{
@@ -350,10 +355,74 @@ export const CalendarReactView: React.FC<CalendarReactViewProps> = ({
   );
 };
 
-interface CalendarEntry {
-  entry: BasesEntry;
-  startDate: Date;
-  endDate?: Date;
+function buildEventsForEntry(calEntry: CalendarEntry): EventInput[] {
+  const baseEvent = buildBaseEvent(calEntry);
+
+  if (!calEntry.recurrenceRule) {
+    return [baseEvent];
+  }
+
+  const excludedDates = [
+    ...calEntry.exceptionDates,
+    ...calEntry.recurrenceOverrides.map((override) => override.recurrenceId),
+  ];
+  const recurrenceInput = buildRecurrenceInput(
+    calEntry.recurrenceRule,
+    calEntry.startDate,
+    excludedDates,
+  );
+
+  const recurringEvent: EventInput = {
+    ...baseEvent,
+    id: `${calEntry.entry.file.path}::recurring`,
+    ...recurrenceInput,
+    duration: getRecurringDuration(calEntry),
+    editable: false,
+    extendedProps: {
+      ...baseEvent.extendedProps,
+      isRecurring: true,
+    },
+  };
+  delete recurringEvent.start;
+  delete recurringEvent.end;
+
+  const overrideEvents = calEntry.recurrenceOverrides
+    .filter((override) => !isCancelledOverride(override))
+    .map((override, index): EventInput => {
+      const overrideStart = override.startDate ?? override.recurrenceId;
+      const overrideEnd = override.endDate
+        ? getAdjustedEndDateForDates(overrideStart, override.endDate)
+        : undefined;
+
+      return {
+        ...baseEvent,
+        id: `${calEntry.entry.file.path}::override::${index}`,
+        start: overrideStart,
+        end: overrideEnd,
+        editable: false,
+        extendedProps: {
+          ...baseEvent.extendedProps,
+          recurrenceOverride: override,
+        },
+      };
+    });
+
+  return [recurringEvent, ...overrideEvents];
+}
+
+function buildBaseEvent(calEntry: CalendarEntry): EventInput {
+  const adjustedEndDate = getAdjustedEndDate(calEntry);
+  return {
+    id: calEntry.entry.file.path,
+    title: calEntry.entry.file.basename,
+    start: calEntry.startDate,
+    end: adjustedEndDate,
+    allDay: true,
+    extendedProps: {
+      entry: calEntry.entry,
+      originalEndDate: calEntry.endDate,
+    },
+  };
 }
 
 function tryGetValue(entry: BasesEntry, propId: BasesPropertyId): Value | null {
@@ -362,4 +431,169 @@ function tryGetValue(entry: BasesEntry, propId: BasesPropertyId): Value | null {
   } catch {
     return null;
   }
+}
+
+function getAdjustedEndDate(calEntry: CalendarEntry): Date | undefined {
+  if (!calEntry.endDate) return undefined;
+  return getAdjustedEndDateForDates(calEntry.startDate, calEntry.endDate);
+}
+
+function getAdjustedEndDateForDates(
+  startDate: Date,
+  endDate: Date,
+): Date | undefined {
+  const startDateOnly = new Date(
+    startDate.getFullYear(),
+    startDate.getMonth(),
+    startDate.getDate(),
+  );
+  const endDateOnly = new Date(
+    endDate.getFullYear(),
+    endDate.getMonth(),
+    endDate.getDate(),
+  );
+
+  if (startDateOnly.getTime() === endDateOnly.getTime()) {
+    // Same day event - don't set end date to avoid showing as multi-day
+    return undefined;
+  }
+
+  // Multi-day event - add one day to make end date inclusive
+  const adjustedEndDate = new Date(endDate);
+  adjustedEndDate.setDate(adjustedEndDate.getDate() + 1);
+  return adjustedEndDate;
+}
+
+function getRecurringDuration(
+  calEntry: CalendarEntry,
+): DurationInput | undefined {
+  const adjustedEndDate = getAdjustedEndDate(calEntry);
+  if (!adjustedEndDate) return undefined;
+
+  const durationMilliseconds =
+    adjustedEndDate.getTime() - calEntry.startDate.getTime();
+  if (durationMilliseconds <= 0) return undefined;
+
+  const millisecondsPerDay = 24 * 60 * 60 * 1000;
+  if (durationMilliseconds % millisecondsPerDay === 0) {
+    return { days: durationMilliseconds / millisecondsPerDay };
+  }
+
+  return { milliseconds: durationMilliseconds };
+}
+
+function buildRecurrenceInput(
+  recurrenceRule: string,
+  startDate: Date,
+  exceptionDates: Date[],
+): EventInput {
+  return {
+    rrule: buildRRuleString(recurrenceRule, startDate, exceptionDates),
+  } as EventInput;
+}
+
+function buildRRuleString(
+  recurrenceRule: string,
+  startDate: Date,
+  exceptionDates: Date[],
+): string {
+  const trimmedRule = recurrenceRule.trim();
+  const lines = trimmedRule
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const hasStart = lines.some((line) =>
+    line.toUpperCase().startsWith("DTSTART"),
+  );
+  const hasRRule = lines.some((line) =>
+    line.toUpperCase().startsWith("RRULE:"),
+  );
+  const startLine = lines.find((line) =>
+    line.toUpperCase().startsWith("DTSTART"),
+  );
+  const formatDate = getRRuleDateFormatter(startLine);
+  const normalizedLines = [
+    ...(hasStart ? [] : [`DTSTART:${formatDate(startDate)}`]),
+    ...(hasRRule ? lines : [`RRULE:${trimmedRule}`]),
+  ];
+
+  const formattedExceptionDates = exceptionDates.map(formatDate);
+  normalizedLines.push(
+    ...formattedExceptionDates.map((exceptionDate) => `EXDATE:${exceptionDate}`),
+  );
+
+  return normalizedLines.join("\n");
+}
+
+function getRRuleDateFormatter(
+  startLine: string | undefined,
+): (date: Date) => string {
+  const normalizedStartLine = startLine?.toUpperCase() ?? "";
+  if (normalizedStartLine.includes("VALUE=DATE")) {
+    return formatRRuleLocalDate;
+  }
+
+  if (normalizedStartLine.endsWith("Z")) {
+    return formatRRuleUtcDateTime;
+  }
+
+  return formatRRuleLocalDateTime;
+}
+
+function formatRRuleLocalDate(date: Date): string {
+  const pad = (value: number) => value.toString().padStart(2, "0");
+  return [
+    date.getFullYear(),
+    pad(date.getMonth() + 1),
+    pad(date.getDate()),
+  ].join("");
+}
+
+function formatRRuleLocalDateTime(date: Date): string {
+  const pad = (value: number) => value.toString().padStart(2, "0");
+  return [
+    date.getFullYear(),
+    pad(date.getMonth() + 1),
+    pad(date.getDate()),
+    "T",
+    pad(date.getHours()),
+    pad(date.getMinutes()),
+    pad(date.getSeconds()),
+  ].join("");
+}
+
+function formatRRuleUtcDateTime(date: Date): string {
+  const pad = (value: number) => value.toString().padStart(2, "0");
+  return [
+    date.getUTCFullYear(),
+    pad(date.getUTCMonth() + 1),
+    pad(date.getUTCDate()),
+    "T",
+    pad(date.getUTCHours()),
+    pad(date.getUTCMinutes()),
+    pad(date.getUTCSeconds()),
+    "Z",
+  ].join("");
+}
+
+function getOverrideValue(
+  recurrenceOverride: CalendarRecurrenceOverride | undefined,
+  propId: BasesPropertyId,
+): Value | null {
+  if (!recurrenceOverride) return null;
+
+  return (
+    recurrenceOverride.propertyOverrides[propId] ??
+    (propId.startsWith("note.")
+      ? recurrenceOverride.propertyOverrides[propId.slice(5)]
+      : undefined) ??
+    null
+  );
+}
+
+function isCancelledOverride(
+  recurrenceOverride: CalendarRecurrenceOverride,
+): boolean {
+  const status = recurrenceOverride.status?.trim().toLowerCase();
+  return status === "cancelled" || status === "canceled" || status === "done";
 }
